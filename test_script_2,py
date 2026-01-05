@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""
+SCREENING SCRIPT: Find mines that likely opened AFTER 2007
+Tests all 331 mines on 2007 imagery and ranks by detection confidence
+"""
+
+import ee
+import geopandas as gpd
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import RandomForestClassifier
+from shapely.geometry import Point, Polygon
+from scipy.spatial import ConvexHull
+import json
+import os
+from tqdm import tqdm
+import warnings
+warnings.filterwarnings('ignore')
+
+# ============================================================================
+# CONFIG
+# ============================================================================
+
+CONFIG = {
+    'input_geojson': 'data/mines_16_12_25.geojson',
+    'output_file': 'output/screening_results_2007.csv',
+    'test_year': 2007,
+    'cloud_cover_max': 20,
+    'classification_threshold': 0.3,
+    'positive_samples': 200,  # Reduced for speed
+    'negative_samples': 200,
+    'min_pixels': 5,
+}
+
+print("="*70)
+print("MINE SCREENING FOR 2007 DETECTION")
+print("="*70)
+print(f"\nThis will test all 331 mines to find which ones existed in {CONFIG['test_year']}")
+print("Low detection = mine likely opened after 2007")
+print("High detection = mine existed in 2007")
+print("\nExpected runtime: ~20-30 minutes")
+print("="*70)
+
+# ============================================================================
+# INITIALIZE
+# ============================================================================
+
+print("\nInitializing Google Earth Engine...")
+try:
+    ee.Initialize(project='ed-sayandasgupta97')
+    print("✓ Earth Engine initialized")
+except Exception as e:
+    print(f"✗ Error: {e}")
+    exit(1)
+
+print(f"\nLoading mines from {CONFIG['input_geojson']}...")
+mines_gdf = gpd.read_file(CONFIG['input_geojson'])
+
+if mines_gdf.crs != 'EPSG:4326':
+    mines_gdf = mines_gdf.to_crs('EPSG:4326')
+
+mines_gdf['mine_id'] = range(len(mines_gdf))
+mines_gdf['area'] = mines_gdf.geometry.area
+
+print(f"✓ Loaded {len(mines_gdf)} mines")
+
+os.makedirs('output', exist_ok=True)
+
+# ============================================================================
+# FUNCTIONS
+# ============================================================================
+
+def get_landsat_collection(year):
+    """Get Landsat collection."""
+    start_date = f'{year}-01-01'
+    end_date = f'{year}-12-31'
+    
+    if year <= 2011:
+        collection = ee.ImageCollection('LANDSAT/LT05/C02/T1_L2') \
+            .filterDate(start_date, end_date) \
+            .filter(ee.Filter.lt('CLOUD_COVER', CONFIG['cloud_cover_max']))
+        landsat_type = 'L5'
+    elif year <= 2013:
+        collection = ee.ImageCollection('LANDSAT/LE07/C02/T1_L2') \
+            .filterDate(start_date, end_date) \
+            .filter(ee.Filter.lt('CLOUD_COVER', CONFIG['cloud_cover_max']))
+        landsat_type = 'L7'
+    else:
+        collection = ee.ImageCollection('LANDSAT/LC08/C02/T1_L2') \
+            .filterDate(start_date, end_date) \
+            .filter(ee.Filter.lt('CLOUD_COVER', CONFIG['cloud_cover_max']))
+        landsat_type = 'L8'
+    
+    return collection, landsat_type
+
+
+def calculate_indices(image, landsat_type):
+    """Calculate spectral indices."""
+    if landsat_type == 'L8':
+        image = image.select(
+            ['SR_B2', 'SR_B3', 'SR_B4', 'SR_B5', 'SR_B6', 'SR_B7'],
+            ['blue', 'green', 'red', 'nir', 'swir1', 'swir2']
+        )
+    else:
+        image = image.select(
+            ['SR_B1', 'SR_B2', 'SR_B3', 'SR_B4', 'SR_B5', 'SR_B7'],
+            ['blue', 'green', 'red', 'nir', 'swir1', 'swir2']
+        )
+    
+    nir = image.select('nir')
+    red = image.select('red')
+    green = image.select('green')
+    swir1 = image.select('swir1')
+    
+    ndvi = nir.subtract(red).divide(nir.add(red)).rename('NDVI')
+    ndbi = swir1.subtract(nir).divide(swir1.add(nir)).rename('NDBI')
+    ndwi = green.subtract(nir).divide(green.add(nir)).rename('NDWI')
+    bsi = swir1.add(red).subtract(nir).subtract(green) \
+        .divide(swir1.add(red).add(nir).add(green)).rename('BSI')
+    
+    return image.addBands([ndvi, ndbi, ndwi, bsi])
+
+
+def sample_points_from_polygon(polygon_geom, n_points, label):
+    """Sample points from polygon."""
+    bounds = polygon_geom.bounds
+    points = []
+    attempts = 0
+    max_attempts = n_points * 20
+    
+    while len(points) < n_points and attempts < max_attempts:
+        x = np.random.uniform(bounds[0], bounds[2])
+        y = np.random.uniform(bounds[1], bounds[3])
+        point = Point(x, y)
+        
+        if polygon_geom.contains(point):
+            points.append({'geometry': point, 'label': label})
+        attempts += 1
+    
+    return points
+
+
+def sample_negative_points_zambia(n_points, all_mines_geom):
+    """Sample negative points from Zambia."""
+    zambia_bounds = [21.999371, -18.079473, 33.705704, -8.224257]
+    
+    points = []
+    attempts = 0
+    max_attempts = n_points * 20
+    
+    while len(points) < n_points and attempts < max_attempts:
+        x = np.random.uniform(zambia_bounds[0], zambia_bounds[2])
+        y = np.random.uniform(zambia_bounds[1], zambia_bounds[3])
+        point = Point(x, y)
+        
+        if not all_mines_geom.contains(point):
+            points.append({'geometry': point, 'label': 0})
+        attempts += 1
+    
+    return points
+
+
+def test_mine_detection(mine_geom, clf, feature_names, year):
+    """Test if mine is detected in given year."""
+    from shapely.geometry import mapping
+    
+    try:
+        collection, landsat_type = get_landsat_collection(year)
+        ee_mine_geom = ee.Geometry(mapping(mine_geom))
+        
+        # Check imagery availability
+        count = collection.filterBounds(ee_mine_geom).size().getInfo()
+        
+        if count == 0:
+            return {
+                'detected': False,
+                'confidence': 0.0,
+                'n_pixels': 0,
+                'n_images': 0,
+                'reason': 'no_imagery'
+            }
+        
+        # Get composite
+        image = collection.filterBounds(ee_mine_geom).median()
+        image_with_indices = calculate_indices(image, landsat_type)
+        feature_bands = ['blue', 'green', 'red', 'nir', 'swir1', 'swir2', 'NDVI', 'NDBI', 'NDWI', 'BSI']
+        features = image_with_indices.select(feature_bands)
+        
+        # Sample pixels
+        mine_image = features.clip(ee_mine_geom)
+        sample_points = mine_image.sample(
+            region=ee_mine_geom,
+            scale=30,
+            numPixels=500,  # Reduced for speed
+            geometries=False
+        )
+        
+        sample_data = sample_points.getInfo()
+        
+        if len(sample_data['features']) == 0:
+            return {
+                'detected': False,
+                'confidence': 0.0,
+                'n_pixels': 0,
+                'n_images': count,
+                'reason': 'no_pixels'
+            }
+        
+        # Extract features
+        df = pd.DataFrame([f['properties'] for f in sample_data['features']])
+        
+        # Ensure all features exist
+        for fname in feature_names:
+            if fname not in df.columns:
+                df[fname] = 0
+        
+        X = df[feature_names]
+        
+        # Predict
+        probs = clf.predict_proba(X)[:, 1]
+        
+        # Count pixels above threshold
+        mine_mask = probs >= CONFIG['classification_threshold']
+        n_detected = mine_mask.sum()
+        
+        return {
+            'detected': n_detected >= CONFIG['min_pixels'],
+            'confidence': float(probs.mean()),
+            'confidence_max': float(probs.max()),
+            'confidence_min': float(probs.min()),
+            'n_pixels': int(n_detected),
+            'n_pixels_sampled': len(probs),
+            'n_images': count,
+            'reason': 'detected' if n_detected >= CONFIG['min_pixels'] else 'below_threshold'
+        }
+    
+    except Exception as e:
+        return {
+            'detected': False,
+            'confidence': 0.0,
+            'n_pixels': 0,
+            'n_images': 0,
+            'reason': f'error: {str(e)[:50]}'
+        }
+
+
+# ============================================================================
+# MAIN
+# ============================================================================
+
+def main():
+    print(f"\n{'='*70}")
+    print(f"STEP 1: TRAIN CLASSIFIER ON 2024 DATA")
+    print(f"{'='*70}")
+    
+    # Use top 10 biggest mines for training (representative sample)
+    top_mines = mines_gdf.nlargest(10, 'area')
+    
+    print(f"\nTraining on top 10 biggest mines...")
+    
+    # Generate training samples
+    positive_samples = []
+    for idx, row in top_mines.iterrows():
+        samples = sample_points_from_polygon(
+            row.geometry,
+            CONFIG['positive_samples'] // 10,
+            label=1
+        )
+        positive_samples.extend(samples)
+    
+    print(f"  ✓ Generated {len(positive_samples)} positive samples")
+    
+    # Negative samples
+    from shapely.ops import unary_union
+    all_mines_geom = unary_union(mines_gdf.geometry)
+    negative_samples = sample_negative_points_zambia(
+        CONFIG['negative_samples'],
+        all_mines_geom
+    )
+    
+    print(f"  ✓ Generated {len(negative_samples)} negative samples")
+    
+    training_samples = positive_samples + negative_samples
+    
+    # Extract features from 2024
+    print(f"\nExtracting features from 2024...")
+    
+    collection, landsat_type = get_landsat_collection(2024)
+    image = collection.median()
+    image_with_indices = calculate_indices(image, landsat_type)
+    feature_bands = ['blue', 'green', 'red', 'nir', 'swir1', 'swir2', 'NDVI', 'NDBI', 'NDWI', 'BSI']
+    features = image_with_indices.select(feature_bands)
+    
+    # Sample in batches
+    all_dfs = []
+    batch_size = 500
+    
+    for i in tqdm(range(0, len(training_samples), batch_size), desc="  Batches"):
+        batch = training_samples[i:i+batch_size]
+        
+        features_list = []
+        for sample in batch:
+            ee_point = ee.Geometry.Point([sample['geometry'].x, sample['geometry'].y])
+            feature = ee.Feature(ee_point, {'label': sample['label']})
+            features_list.append(feature)
+        
+        fc = ee.FeatureCollection(features_list)
+        
+        sampled = features.sampleRegions(
+            collection=fc,
+            scale=30,
+            geometries=False
+        )
+        
+        try:
+            data = sampled.getInfo()
+            df_batch = pd.DataFrame([f['properties'] for f in data['features']])
+            all_dfs.append(df_batch)
+        except:
+            continue
+    
+    df_features = pd.concat(all_dfs, ignore_index=True)
+    
+    X = df_features.drop('label', axis=1)
+    y = df_features['label']
+    
+    print(f"  ✓ Extracted features for {len(X)} samples")
+    
+    # Train classifier
+    print(f"\nTraining classifier...")
+    clf = RandomForestClassifier(
+        n_estimators=100,
+        max_depth=20,
+        random_state=42,
+        n_jobs=-1
+    )
+    clf.fit(X, y)
+    print(f"  ✓ Classifier trained")
+    
+    feature_names = X.columns.tolist()
+    
+    # ========================================================================
+    # STEP 2: TEST ALL MINES ON 2007
+    # ========================================================================
+    
+    print(f"\n{'='*70}")
+    print(f"STEP 2: SCREENING ALL {len(mines_gdf)} MINES ON {CONFIG['test_year']}")
+    print(f"{'='*70}")
+    
+    results = []
+    
+    for idx, row in tqdm(mines_gdf.iterrows(), total=len(mines_gdf), desc="Screening mines"):
+        result = test_mine_detection(row.geometry, clf, feature_names, CONFIG['test_year'])
+        
+        results.append({
+            'mine_id': row['mine_id'],
+            'area_sq_deg': row['area'],
+            'detected': result['detected'],
+            'confidence': result['confidence'],
+            'confidence_max': result.get('confidence_max', 0),
+            'confidence_min': result.get('confidence_min', 0),
+            'n_pixels': result['n_pixels'],
+            'n_pixels_sampled': result.get('n_pixels_sampled', 0),
+            'n_images': result['n_images'],
+            'reason': result['reason']
+        })
+    
+    # Save results
+    df_results = pd.DataFrame(results)
+    df_results.to_csv(CONFIG['output_file'], index=False)
+    
+    print(f"\n✓ Saved results to {CONFIG['output_file']}")
+    
+    # ========================================================================
+    # SUMMARY
+    # ========================================================================
+    
+    print(f"\n{'='*70}")
+    print(f"SCREENING RESULTS SUMMARY")
+    print(f"{'='*70}")
+    
+    detected = df_results[df_results['detected'] == True]
+    not_detected = df_results[df_results['detected'] == False]
+    
+    print(f"\n📊 DETECTION STATS:")
+    print(f"  Detected in 2007: {len(detected)} mines ({len(detected)/len(df_results)*100:.1f}%)")
+    print(f"  NOT detected in 2007: {len(not_detected)} mines ({len(not_detected)/len(df_results)*100:.1f}%)")
+    
+    print(f"\n🎯 TOP 10 LOWEST CONFIDENCE (likely NEW mines):")
+    print("-" * 70)
+    lowest = df_results.nsmallest(10, 'confidence')
+    for _, row in lowest.iterrows():
+        print(f"  Mine #{int(row['mine_id']):3d}: conf={row['confidence']:.3f}, pixels={int(row['n_pixels']):4d}, area={row['area_sq_deg']:.6f}")
+    
+    print(f"\n✅ TOP 10 HIGHEST CONFIDENCE (definitely existed in 2007):")
+    print("-" * 70)
+    highest = df_results.nsmallest(10, 'confidence')
+    for _, row in highest.iterrows():
+        print(f"  Mine #{int(row['mine_id']):3d}: conf={row['confidence']:.3f}, pixels={int(row['n_pixels']):4d}, area={row['area_sq_deg']:.6f}")
+    
+    print(f"\n📈 CONFIDENCE DISTRIBUTION:")
+    print(f"  Mean: {df_results['confidence'].mean():.3f}")
+    print(f"  Median: {df_results['confidence'].median():.3f}")
+    print(f"  Std: {df_results['confidence'].std():.3f}")
+    print(f"  Min: {df_results['confidence'].min():.3f}")
+    print(f"  Max: {df_results['confidence'].max():.3f}")
+    
+    print(f"\n💡 NEXT STEPS:")
+    print(f"  1. Check output/screening_results_2007.csv")
+    print(f"  2. Pick a mine from 'TOP 10 LOWEST CONFIDENCE' list")
+    print(f"  3. Run full temporal test on that mine")
+    print(f"  4. Should see LOW detection in 2007, HIGH in 2024")
+    
+    print(f"\n{'='*70}")
+
+
+if __name__ == "__main__":
+    main()
